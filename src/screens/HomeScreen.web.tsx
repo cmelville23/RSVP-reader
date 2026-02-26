@@ -1,7 +1,9 @@
 /**
- * Web-specific HomeScreen — supports PDF, EPUB, HTML, Markdown, plain text.
- * PDF/EPUB parsed in a hidden <iframe> via PARSER_HTML (PDF.js + JSZip on CDN).
- * TXT/MD/HTML parsed directly in JS (no network dependency).
+ * Web HomeScreen — library-first UI inspired by Pocket / Matter.
+ *
+ * Primary view: saved article queue with URL input for adding new articles.
+ * Secondary: file upload and Gutenberg browsing for immediate reading.
+ * Articles auto-archive when finished in the Reader.
  */
 import React, {
   useCallback,
@@ -47,6 +49,17 @@ import {
   bestGutenbergFormat,
   fetchGutenbergSearch,
 } from "../utils/gutenberg";
+import {
+  LibraryItem,
+  getLibrary,
+  addToLibrary,
+  archiveItem,
+  unarchiveItem,
+  removeFromLibrary,
+  fetchArticle,
+  makeLibraryFileKey,
+  timeAgo,
+} from "../utils/library";
 import { t, formatTimeLeft } from "../utils/i18n";
 import { useLanguage } from "../contexts/LanguageContext";
 import { useTheme } from "../contexts/ThemeContext";
@@ -55,7 +68,7 @@ import type { RootStackParamList } from "../../App";
 
 type Props = NativeStackScreenProps<RootStackParamList, "Home">;
 type ParseState = "idle" | "loading" | "parsing" | "ready" | "error";
-type InputMode = "file" | "gutenberg";
+type LibraryTab = "queue" | "archive";
 
 const SERIF = Platform.select({
   ios: "Georgia",
@@ -100,16 +113,24 @@ export default function HomeScreen({ navigation }: Props) {
     ...FORMAT_LABEL_BASE,
     txt: t(lang, "plainText"),
   };
+
+  // ── WPM state ──────────────────────────────────────────────────────────────
   const [wpm, setWpm] = useState(250);
+
+  // ── Library state ──────────────────────────────────────────────────────────
+  const [libraryTab, setLibraryTab] = useState<LibraryTab>("queue");
+  const [library, setLibrary] = useState<LibraryItem[]>([]);
+  const [urlInput, setUrlInput] = useState("");
+  const [savingUrl, setSavingUrl] = useState(false);
+
+  // ── File upload state ──────────────────────────────────────────────────────
   const [parseState, setParseState] = useState<ParseState>("idle");
   const [fileName, setFileName] = useState<string | null>(null);
   const [fileType, setFileType] = useState<FileType>("pdf");
   const [progress, setProgress] = useState({ current: 0, total: 0 });
   const [words, setWords] = useState<WordEntry[]>([]);
   const [numPages, setNumPages] = useState(0);
-  const [inputMode, setInputMode] = useState<InputMode>("file");
 
-  // Progress / starting page state
   const [fileKey, setFileKey] = useState("");
   const [savedProgress, setSavedProgress] = useState<SavedProgress | null>(
     null,
@@ -118,14 +139,15 @@ export default function HomeScreen({ navigation }: Props) {
   const [startPageText, setStartPageText] = useState("1");
   const [startWordIndex, setStartWordIndex] = useState(0);
 
+  // ── Gutenberg state ────────────────────────────────────────────────────────
+  const [showGutenberg, setShowGutenberg] = useState(false);
   const [gutenbergQuery, setGutenbergQuery] = useState("");
   const [gutenbergResults, setGutenbergResults] = useState<GutenbergBook[]>([]);
   const [gutenbergSearching, setGutenbergSearching] = useState(false);
 
-  // Refs so the focus listener always reads the latest values without re-registering
+  // ── Refs ────────────────────────────────────────────────────────────────────
   const fileKeyRef = useRef<string>("");
   const parseStateRef = useRef<ParseState>("idle");
-
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const iframeReady = useRef(false);
@@ -149,7 +171,23 @@ export default function HomeScreen({ navigation }: Props) {
     [sendToIframe],
   );
 
-  // Messages from iframe
+  // ── Load library on mount & focus ──────────────────────────────────────────
+  const refreshLibrary = useCallback(async () => {
+    setLibrary(await getLibrary());
+  }, []);
+
+  useEffect(() => {
+    refreshLibrary();
+  }, [refreshLibrary]);
+
+  useEffect(() => {
+    const unsubscribe = navigation.addListener("focus", () => {
+      refreshLibrary();
+    });
+    return unsubscribe;
+  }, [navigation, refreshLibrary]);
+
+  // ── Messages from iframe ───────────────────────────────────────────────────
   useEffect(() => {
     const handler = (event: MessageEvent) => {
       if (!event.data) return;
@@ -185,7 +223,7 @@ export default function HomeScreen({ navigation }: Props) {
     return () => window.removeEventListener("message", handler);
   }, [sendToIframe]);
 
-  // Mount hidden file input + iframe
+  // ── Mount hidden file input + iframe ───────────────────────────────────────
   useEffect(() => {
     const input = document.createElement("input");
     input.type = "file";
@@ -206,7 +244,6 @@ export default function HomeScreen({ navigation }: Props) {
     };
   }, [iframeSrc]);
 
-  // Keep refs current so the focus listener always has fresh values
   fileKeyRef.current = fileKey;
   parseStateRef.current = parseState;
 
@@ -219,13 +256,11 @@ export default function HomeScreen({ navigation }: Props) {
     setStartWordIndex(wordIdx);
   }, []);
 
-  // Load saved progress whenever parsing first finishes
   useEffect(() => {
     if (parseState !== "ready" || !fileKey) return;
     loadProgress(fileKey).then(applyProgress);
   }, [parseState, fileKey, applyProgress]);
 
-  // Re-load saved progress whenever the screen comes back into focus (e.g. returning from Reader)
   useEffect(() => {
     const unsubscribe = navigation.addListener("focus", () => {
       if (!fileKeyRef.current || parseStateRef.current !== "ready") return;
@@ -234,7 +269,91 @@ export default function HomeScreen({ navigation }: Props) {
     return unsubscribe;
   }, [navigation, applyProgress]);
 
-  // ── File upload ───────────────────────────────────────────────────────────
+  // ── Save URL to library ────────────────────────────────────────────────────
+  const handleSaveUrl = useCallback(async () => {
+    const url = urlInput.trim();
+    if (!url) return;
+
+    // Basic URL validation
+    let normalizedUrl = url;
+    if (!/^https?:\/\//i.test(normalizedUrl)) {
+      normalizedUrl = "https://" + normalizedUrl;
+    }
+
+    setSavingUrl(true);
+    try {
+      const article = await fetchArticle(normalizedUrl);
+      const item: LibraryItem = {
+        id: String(Date.now()) + Math.random().toString(36).slice(2, 6),
+        title: article.title,
+        url: normalizedUrl,
+        domain: article.domain,
+        addedAt: Date.now(),
+        status: "queue",
+        wordCount: article.wordCount,
+        content: article.content,
+      };
+      await addToLibrary(item);
+      setUrlInput("");
+      setLibraryTab("queue");
+      await refreshLibrary();
+    } catch (err) {
+      alert(
+        "Could not save article: " +
+          (err instanceof Error ? err.message : String(err)),
+      );
+    } finally {
+      setSavingUrl(false);
+    }
+  }, [urlInput, refreshLibrary]);
+
+  // ── Read library item ──────────────────────────────────────────────────────
+  const readLibraryItem = useCallback(
+    async (item: LibraryItem) => {
+      const fKey = makeLibraryFileKey(item.id);
+      const { words: parsed, numPages: np } = parseTextContent(
+        item.content,
+        "html",
+      );
+      const saved = await loadProgress(fKey);
+      navigation.navigate("Reader", {
+        words: parsed,
+        wpm,
+        numPages: np,
+        startIndex: saved?.wordIndex ?? 0,
+        fileKey: fKey,
+        libraryItemId: item.id,
+      });
+    },
+    [navigation, wpm],
+  );
+
+  // ── Library item actions ───────────────────────────────────────────────────
+  const handleArchive = useCallback(
+    async (id: string) => {
+      await archiveItem(id);
+      await refreshLibrary();
+    },
+    [refreshLibrary],
+  );
+
+  const handleUnarchive = useCallback(
+    async (id: string) => {
+      await unarchiveItem(id);
+      await refreshLibrary();
+    },
+    [refreshLibrary],
+  );
+
+  const handleRemove = useCallback(
+    async (id: string) => {
+      await removeFromLibrary(id);
+      await refreshLibrary();
+    },
+    [refreshLibrary],
+  );
+
+  // ── File upload ────────────────────────────────────────────────────────────
   const pickFile = useCallback(() => {
     const input = fileInputRef.current;
     if (!input) return;
@@ -284,6 +403,7 @@ export default function HomeScreen({ navigation }: Props) {
     input.click();
   }, [dispatch]);
 
+  // ── Gutenberg ──────────────────────────────────────────────────────────────
   const searchGutenberg = useCallback(async () => {
     const q = gutenbergQuery.trim();
     if (!q) return;
@@ -309,13 +429,12 @@ export default function HomeScreen({ navigation }: Props) {
         if (open) window.open(fmt.url, "_blank");
         return;
       }
-      // EPUB or PDF — download in new tab, then switch to Upload
       window.open(fmt.url, "_blank");
-      setInputMode("file");
     },
     [lang],
   );
 
+  // ── Start reading (file upload) ────────────────────────────────────────────
   const startReading = useCallback(() => {
     navigation.navigate("Reader", {
       words,
@@ -350,13 +469,15 @@ export default function HomeScreen({ navigation }: Props) {
   const isBusy = parseState === "loading" || parseState === "parsing";
   const fillPct = ((wpm - 50) / (MAX_WPM - 50)) * 100;
 
+  const queueItems = library.filter((i) => i.status === "queue");
+  const archiveItems = library.filter((i) => i.status === "archived");
+
   return (
     <View style={styles.container}>
       <meta
         name="viewport"
         content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=0"
       />
-      {/* https://raw.githubusercontent.com/jottenlips/speeder-reader/refs/heads/main/social-image.png social image */}
       <meta
         property="og:title"
         content="SpeederReader: Speed Reading for Everyone, Read More Books!"
@@ -373,6 +494,7 @@ export default function HomeScreen({ navigation }: Props) {
         contentContainerStyle={styles.scroll}
         keyboardShouldPersistTaps="handled"
       >
+        {/* ── Header ──────────────────────────────────────────────────────── */}
         <View style={styles.header}>
           <Logo size={56} color={c.textPrimary} />
           <Text style={styles.title}>SpeederReader</Text>
@@ -390,250 +512,331 @@ export default function HomeScreen({ navigation }: Props) {
           </View>
         </View>
 
-        {/* WPM */}
-        <View style={styles.section}>
-          <Text style={styles.label}>{t(lang, "readingSpeed")}</Text>
-          <View style={styles.wpmRow}>
-            <TouchableOpacity
-              style={styles.wpmBtn}
-              onPress={() => adjustWpm(-25)}
-            >
-              <Text style={styles.wpmBtnText}>−</Text>
-            </TouchableOpacity>
-            <Text style={styles.wpmValue}>
-              {wpm} {t(lang, "wpm")}
-            </Text>
-            <TouchableOpacity
-              style={styles.wpmBtn}
-              onPress={() => adjustWpm(25)}
-            >
-              <Text style={styles.wpmBtnText}>+</Text>
-            </TouchableOpacity>
-          </View>
-          <View style={styles.trackWrap}>
-            <View style={styles.track}>
-              <View style={[styles.fill, { width: `${fillPct}%` as any }]} />
-            </View>
-            <View style={styles.trackLabels}>
-              <Text style={styles.trackLabel}>50</Text>
-              <Text style={styles.trackLabel}>{MAX_WPM}</Text>
-            </View>
-          </View>
+        {/* ── WPM (compact) ───────────────────────────────────────────────── */}
+        <View style={styles.wpmRowCompact}>
+          <TouchableOpacity
+            style={styles.wpmBtnSmall}
+            onPress={() => adjustWpm(-25)}
+          >
+            <Text style={styles.wpmBtnSmallText}>−</Text>
+          </TouchableOpacity>
+          <Text style={styles.wpmValueCompact}>
+            {wpm} {t(lang, "wpm")}
+          </Text>
+          <TouchableOpacity
+            style={styles.wpmBtnSmall}
+            onPress={() => adjustWpm(25)}
+          >
+            <Text style={styles.wpmBtnSmallText}>+</Text>
+          </TouchableOpacity>
         </View>
 
         <View style={styles.divider} />
 
-        {/* Mode toggle */}
+        {/* ── Library tabs ────────────────────────────────────────────────── */}
         <View style={styles.modeToggle}>
           <TouchableOpacity
             style={[
               styles.modeBtn,
-              inputMode === "file" && styles.modeBtnActive,
+              libraryTab === "queue" && styles.modeBtnActive,
             ]}
-            onPress={() => {
-              setInputMode("file");
-              if (!isBusy) pickFile();
-            }}
+            onPress={() => setLibraryTab("queue")}
           >
             <Text
               style={[
                 styles.modeBtnText,
-                inputMode === "file" && styles.modeBtnActiveText,
+                libraryTab === "queue" && styles.modeBtnActiveText,
               ]}
             >
-              {t(lang, "upload")}
+              {t(lang, "queue")} ({queueItems.length})
             </Text>
           </TouchableOpacity>
           <TouchableOpacity
             style={[
               styles.modeBtn,
-              inputMode === "gutenberg" && styles.modeBtnActive,
+              libraryTab === "archive" && styles.modeBtnActive,
             ]}
-            onPress={() => setInputMode("gutenberg")}
+            onPress={() => setLibraryTab("archive")}
           >
             <Text
               style={[
                 styles.modeBtnText,
-                inputMode === "gutenberg" && styles.modeBtnActiveText,
+                libraryTab === "archive" && styles.modeBtnActiveText,
               ]}
             >
-              {t(lang, "browse")}
+              {t(lang, "archive")} ({archiveItems.length})
             </Text>
           </TouchableOpacity>
         </View>
 
-        <Text style={styles.formatsNote}>{t(lang, "formatsNote")}</Text>
-
-        {inputMode === "file" && (
-          <TouchableOpacity
-            style={[styles.uploadBtn, isBusy && styles.dimmed]}
-            onPress={pickFile}
-            disabled={isBusy}
-          >
-            <Text style={styles.uploadBtnText}>
-              {isBusy
-                ? parseState === "loading"
-                  ? t(lang, "readingFile")
-                  : t(lang, "parsing")
-                : parseState === "ready"
-                  ? t(lang, "chooseAnother")
-                  : t(lang, "chooseFile")}
-            </Text>
-          </TouchableOpacity>
-        )}
-
-        {inputMode === "gutenberg" && (
-          <View>
-            <View style={styles.urlRow}>
-              <TextInput
-                style={styles.urlInput}
-                value={gutenbergQuery}
-                onChangeText={setGutenbergQuery}
-                placeholder={t(lang, "searchPlaceholder")}
-                placeholderTextColor={c.placeholder}
-                autoCapitalize="none"
-                autoCorrect={false}
-                returnKeyType="search"
-                onSubmitEditing={searchGutenberg}
-                editable={!isBusy && !gutenbergSearching}
-              />
-              <TouchableOpacity
-                style={[
-                  styles.urlBtn,
-                  (isBusy || gutenbergSearching || !gutenbergQuery.trim()) &&
-                    styles.dimmed,
-                ]}
-                onPress={searchGutenberg}
-                disabled={
-                  isBusy || gutenbergSearching || !gutenbergQuery.trim()
-                }
-              >
-                <Text style={styles.urlBtnText}>
-                  {gutenbergSearching ? "…" : t(lang, "search")}
-                </Text>
-              </TouchableOpacity>
-            </View>
-            {gutenbergSearching && (
-              <View style={styles.progressRow}>
-                <ActivityIndicator color={c.accent} size="small" />
-                <Text style={styles.progressText}>
-                  {t(lang, "searchingGutenberg")}
-                </Text>
-              </View>
-            )}
-            {gutenbergResults.map((book) => {
-              const fmt = bestGutenbergFormat(book.formats);
-              const authors = book.authors.map((a) => a.name).join(", ");
-              return (
-                <TouchableOpacity
-                  key={book.id}
-                  style={[styles.bookResult, (!fmt || isBusy) && styles.dimmed]}
-                  onPress={() => fmt && loadGutenbergBook(book, fmt)}
-                  disabled={!fmt || isBusy}
-                >
-                  <Text style={styles.bookTitle} numberOfLines={2}>
-                    {book.title}
-                  </Text>
-                  <Text style={styles.bookAuthor} numberOfLines={1}>
-                    {authors}
-                  </Text>
-                  <Text style={styles.bookMeta}>
-                    {book.download_count.toLocaleString()}{" "}
-                    {t(lang, "downloads")} ·{" "}
-                    {fmt ? fmt.type.toUpperCase() : t(lang, "unavailable")}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
+        {/* ── URL input (queue tab only) ──────────────────────────────────── */}
+        {libraryTab === "queue" && (
+          <View style={styles.urlRow}>
+            <TextInput
+              style={styles.urlInput}
+              value={urlInput}
+              onChangeText={setUrlInput}
+              placeholder={t(lang, "pasteUrl")}
+              placeholderTextColor={c.placeholder}
+              autoCapitalize="none"
+              autoCorrect={false}
+              returnKeyType="go"
+              onSubmitEditing={handleSaveUrl}
+              editable={!savingUrl}
+            />
+            <TouchableOpacity
+              style={[
+                styles.urlBtn,
+                (savingUrl || !urlInput.trim()) && styles.dimmed,
+              ]}
+              onPress={handleSaveUrl}
+              disabled={savingUrl || !urlInput.trim()}
+            >
+              <Text style={styles.urlBtnText}>
+                {savingUrl ? "…" : t(lang, "save")}
+              </Text>
+            </TouchableOpacity>
           </View>
         )}
-
-        {isBusy && (
+        {savingUrl && (
           <View style={styles.progressRow}>
             <ActivityIndicator color={c.accent} size="small" />
             <Text style={styles.progressText}>
-              {parseState === "loading"
-                ? t(lang, "fetching")
-                : `${FORMAT_LABEL[fileType]} · ${
-                    progress.total
-                      ? t(lang, "pageOf", {
-                          current: progress.current,
-                          total: progress.total,
-                        })
-                      : t(lang, "pageNum", { current: progress.current })
-                  }`}
+              {t(lang, "fetchingArticle")}
             </Text>
           </View>
         )}
 
-        {parseState === "ready" && fileName && (
-          <View style={styles.fileInfo}>
-            <Text style={styles.fileInfoName} numberOfLines={1}>
-              ✓ {fileName}
-            </Text>
-            <Text style={styles.fileInfoMeta}>
-              {FORMAT_LABEL[fileType]} · {numPages}{" "}
-              {numPages === 1 ? t(lang, "page") : t(lang, "pages")} ·{" "}
-              {words.length.toLocaleString()} {t(lang, "words")}
-            </Text>
-            <Text style={styles.fileInfoTime}>
-              {formatTimeLeft(lang, words.length - startWordIndex, wpm)}
-            </Text>
-          </View>
+        {/* ── Library items ───────────────────────────────────────────────── */}
+        {libraryTab === "queue" && queueItems.length === 0 && !savingUrl && (
+          <Text style={styles.emptyText}>{t(lang, "emptyQueue")}</Text>
+        )}
+        {libraryTab === "archive" && archiveItems.length === 0 && (
+          <Text style={styles.emptyText}>{t(lang, "emptyArchive")}</Text>
         )}
 
-        {parseState === "ready" && (
+        {(libraryTab === "queue" ? queueItems : archiveItems).map((item) => (
+          <LibraryCard
+            key={item.id}
+            item={item}
+            wpm={wpm}
+            lang={lang}
+            styles={styles}
+            c={c}
+            onRead={() => readLibraryItem(item)}
+            onArchive={
+              item.status === "queue"
+                ? () => handleArchive(item.id)
+                : undefined
+            }
+            onUnarchive={
+              item.status === "archived"
+                ? () => handleUnarchive(item.id)
+                : undefined
+            }
+            onRemove={() => handleRemove(item.id)}
+          />
+        ))}
+
+        {/* ── File upload section ─────────────────────────────────────────── */}
+        {libraryTab === "queue" && (
           <>
-            {/* Saved progress banner */}
-            {savedProgress && (
-              <View style={styles.savedBanner}>
-                <Text style={styles.savedText}>
-                  {t(lang, "savedProgress", { page: savedProgress.page })}
+            <View style={styles.divider} />
+            <Text style={styles.sectionLabel}>{t(lang, "orUploadFile")}</Text>
+            <Text style={styles.formatsNote}>{t(lang, "formatsNote")}</Text>
+
+            <TouchableOpacity
+              style={[styles.uploadBtn, isBusy && styles.dimmed]}
+              onPress={pickFile}
+              disabled={isBusy}
+            >
+              <Text style={styles.uploadBtnText}>
+                {isBusy
+                  ? parseState === "loading"
+                    ? t(lang, "readingFile")
+                    : t(lang, "parsing")
+                  : parseState === "ready"
+                    ? t(lang, "chooseAnother")
+                    : t(lang, "chooseFile")}
+              </Text>
+            </TouchableOpacity>
+
+            {isBusy && (
+              <View style={styles.progressRow}>
+                <ActivityIndicator color={c.accent} size="small" />
+                <Text style={styles.progressText}>
+                  {parseState === "loading"
+                    ? t(lang, "fetching")
+                    : `${FORMAT_LABEL[fileType]} · ${
+                        progress.total
+                          ? t(lang, "pageOf", {
+                              current: progress.current,
+                              total: progress.total,
+                            })
+                          : t(lang, "pageNum", { current: progress.current })
+                      }`}
                 </Text>
-                <TouchableOpacity
-                  onPress={() => {
-                    clearProgress(fileKey);
-                    setSavedProgress(null);
-                    setStartPage(1);
-                    setStartPageText("1");
-                  }}
-                >
-                  <Text style={styles.savedClear}>{t(lang, "clear")}</Text>
-                </TouchableOpacity>
               </View>
             )}
 
-            {/* Start page picker */}
-            <View style={styles.startPageRow}>
-              <Text style={styles.startPageLabel}>
-                {t(lang, "startFromPage")}
-              </Text>
-              <View style={styles.startPageControls}>
-                <TouchableOpacity
-                  style={styles.startPageBtn}
-                  onPress={() => adjustStartPage(-1)}
-                >
-                  <Text style={styles.startPageBtnText}>−</Text>
-                </TouchableOpacity>
-                <TextInput
-                  style={styles.startPageInput}
-                  value={startPageText}
-                  onChangeText={handleStartPageText}
-                  keyboardType="number-pad"
-                  selectTextOnFocus
-                />
-                <TouchableOpacity
-                  style={styles.startPageBtn}
-                  onPress={() => adjustStartPage(1)}
-                >
-                  <Text style={styles.startPageBtnText}>+</Text>
-                </TouchableOpacity>
+            {parseState === "ready" && fileName && (
+              <View style={styles.fileInfo}>
+                <Text style={styles.fileInfoName} numberOfLines={1}>
+                  ✓ {fileName}
+                </Text>
+                <Text style={styles.fileInfoMeta}>
+                  {FORMAT_LABEL[fileType]} · {numPages}{" "}
+                  {numPages === 1 ? t(lang, "page") : t(lang, "pages")} ·{" "}
+                  {words.length.toLocaleString()} {t(lang, "words")}
+                </Text>
+                <Text style={styles.fileInfoTime}>
+                  {formatTimeLeft(lang, words.length - startWordIndex, wpm)}
+                </Text>
               </View>
-            </View>
+            )}
 
-            <TouchableOpacity style={styles.startBtn} onPress={startReading}>
-              <Text style={styles.startBtnText}>{t(lang, "startReading")}</Text>
+            {parseState === "ready" && (
+              <>
+                {savedProgress && (
+                  <View style={styles.savedBanner}>
+                    <Text style={styles.savedText}>
+                      {t(lang, "savedProgress", { page: savedProgress.page })}
+                    </Text>
+                    <TouchableOpacity
+                      onPress={() => {
+                        clearProgress(fileKey);
+                        setSavedProgress(null);
+                        setStartPage(1);
+                        setStartPageText("1");
+                      }}
+                    >
+                      <Text style={styles.savedClear}>{t(lang, "clear")}</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+
+                <View style={styles.startPageRow}>
+                  <Text style={styles.startPageLabel}>
+                    {t(lang, "startFromPage")}
+                  </Text>
+                  <View style={styles.startPageControls}>
+                    <TouchableOpacity
+                      style={styles.startPageBtn}
+                      onPress={() => adjustStartPage(-1)}
+                    >
+                      <Text style={styles.startPageBtnText}>−</Text>
+                    </TouchableOpacity>
+                    <TextInput
+                      style={styles.startPageInput}
+                      value={startPageText}
+                      onChangeText={handleStartPageText}
+                      keyboardType="number-pad"
+                      selectTextOnFocus
+                    />
+                    <TouchableOpacity
+                      style={styles.startPageBtn}
+                      onPress={() => adjustStartPage(1)}
+                    >
+                      <Text style={styles.startPageBtnText}>+</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+
+                <TouchableOpacity
+                  style={styles.startBtn}
+                  onPress={startReading}
+                >
+                  <Text style={styles.startBtnText}>
+                    {t(lang, "startReading")}
+                  </Text>
+                </TouchableOpacity>
+              </>
+            )}
+
+            {/* ── Gutenberg section ───────────────────────────────────────── */}
+            <View style={styles.divider} />
+            <TouchableOpacity
+              onPress={() => setShowGutenberg((v) => !v)}
+              style={styles.sectionToggle}
+            >
+              <Text style={styles.sectionLabel}>
+                {t(lang, "orBrowseGutenberg")}
+              </Text>
+              <Text style={styles.sectionChevron}>
+                {showGutenberg ? "▴" : "▾"}
+              </Text>
             </TouchableOpacity>
+
+            {showGutenberg && (
+              <View>
+                <View style={styles.urlRow}>
+                  <TextInput
+                    style={styles.urlInput}
+                    value={gutenbergQuery}
+                    onChangeText={setGutenbergQuery}
+                    placeholder={t(lang, "searchPlaceholder")}
+                    placeholderTextColor={c.placeholder}
+                    autoCapitalize="none"
+                    autoCorrect={false}
+                    returnKeyType="search"
+                    onSubmitEditing={searchGutenberg}
+                    editable={!isBusy && !gutenbergSearching}
+                  />
+                  <TouchableOpacity
+                    style={[
+                      styles.urlBtn,
+                      (isBusy ||
+                        gutenbergSearching ||
+                        !gutenbergQuery.trim()) &&
+                        styles.dimmed,
+                    ]}
+                    onPress={searchGutenberg}
+                    disabled={
+                      isBusy || gutenbergSearching || !gutenbergQuery.trim()
+                    }
+                  >
+                    <Text style={styles.urlBtnText}>
+                      {gutenbergSearching ? "…" : t(lang, "search")}
+                    </Text>
+                  </TouchableOpacity>
+                </View>
+                {gutenbergSearching && (
+                  <View style={styles.progressRow}>
+                    <ActivityIndicator color={c.accent} size="small" />
+                    <Text style={styles.progressText}>
+                      {t(lang, "searchingGutenberg")}
+                    </Text>
+                  </View>
+                )}
+                {gutenbergResults.map((book) => {
+                  const fmt = bestGutenbergFormat(book.formats);
+                  const authors = book.authors.map((a) => a.name).join(", ");
+                  return (
+                    <TouchableOpacity
+                      key={book.id}
+                      style={[
+                        styles.bookResult,
+                        (!fmt || isBusy) && styles.dimmed,
+                      ]}
+                      onPress={() => fmt && loadGutenbergBook(book, fmt)}
+                      disabled={!fmt || isBusy}
+                    >
+                      <Text style={styles.bookTitle} numberOfLines={2}>
+                        {book.title}
+                      </Text>
+                      <Text style={styles.bookAuthor} numberOfLines={1}>
+                        {authors}
+                      </Text>
+                      <Text style={styles.bookMeta}>
+                        {book.download_count.toLocaleString()}{" "}
+                        {t(lang, "downloads")} ·{" "}
+                        {fmt ? fmt.type.toUpperCase() : t(lang, "unavailable")}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            )}
           </>
         )}
 
@@ -650,6 +853,95 @@ export default function HomeScreen({ navigation }: Props) {
   );
 }
 
+// ── Library card component ──────────────────────────────────────────────────
+
+function LibraryCard({
+  item,
+  wpm,
+  lang,
+  styles,
+  c,
+  onRead,
+  onArchive,
+  onUnarchive,
+  onRemove,
+}: {
+  item: LibraryItem;
+  wpm: number;
+  lang: "en" | "es";
+  styles: ReturnType<typeof makeStyles>;
+  c: ThemeColors;
+  onRead: () => void;
+  onArchive?: () => void;
+  onUnarchive?: () => void;
+  onRemove: () => void;
+}) {
+  const [hasProgress, setHasProgress] = useState(false);
+
+  useEffect(() => {
+    const fKey = makeLibraryFileKey(item.id);
+    loadProgress(fKey).then((p) => setHasProgress(p !== null));
+  }, [item.id]);
+
+  const timeStr =
+    item.status === "archived" && item.archivedAt
+      ? t(lang, "readAgo", { time: timeAgo(item.archivedAt) })
+      : t(lang, "savedAgo", { time: timeAgo(item.addedAt) });
+
+  const estMinutes = Math.ceil(item.wordCount / wpm);
+
+  return (
+    <View style={styles.libraryCard}>
+      <TouchableOpacity onPress={onRead} style={styles.libraryCardBody}>
+        <Text style={styles.libraryTitle} numberOfLines={2}>
+          {item.title}
+        </Text>
+        <Text style={styles.libraryDomain} numberOfLines={1}>
+          {item.domain} · {item.wordCount.toLocaleString()} {t(lang, "words")}
+        </Text>
+        <Text style={styles.libraryMeta}>
+          ~{estMinutes}m @ {wpm} {t(lang, "wpm")} · {timeStr}
+        </Text>
+      </TouchableOpacity>
+      <View style={styles.libraryActions}>
+        <TouchableOpacity style={styles.libraryActionBtn} onPress={onRead}>
+          <Text style={styles.libraryActionText}>
+            {hasProgress ? t(lang, "continueReading") : t(lang, "readNow")}
+          </Text>
+        </TouchableOpacity>
+        {onArchive && (
+          <TouchableOpacity
+            style={styles.libraryActionBtnMuted}
+            onPress={onArchive}
+          >
+            <Text style={styles.libraryActionMutedText}>
+              {t(lang, "archiveBtn")}
+            </Text>
+          </TouchableOpacity>
+        )}
+        {onUnarchive && (
+          <TouchableOpacity
+            style={styles.libraryActionBtnMuted}
+            onPress={onUnarchive}
+          >
+            <Text style={styles.libraryActionMutedText}>
+              {t(lang, "unarchiveBtn")}
+            </Text>
+          </TouchableOpacity>
+        )}
+        <TouchableOpacity
+          style={styles.libraryActionBtnMuted}
+          onPress={onRemove}
+        >
+          <Text style={styles.libraryRemoveText}>{t(lang, "removeBtn")}</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+}
+
+// ── Styles ──────────────────────────────────────────────────────────────────
+
 function makeStyles(c: ThemeColors) {
   return StyleSheet.create({
     container: { flex: 1, backgroundColor: c.bg },
@@ -661,7 +953,7 @@ function makeStyles(c: ThemeColors) {
       width: "100%",
     },
 
-    header: { alignItems: "center", marginBottom: 40, gap: 14 },
+    header: { alignItems: "center", marginBottom: 24, gap: 14 },
     title: {
       fontSize: 28,
       fontFamily: SERIF,
@@ -684,56 +976,39 @@ function makeStyles(c: ThemeColors) {
       letterSpacing: 1,
     },
 
-    section: { marginBottom: 8 },
-    label: {
-      fontSize: 11,
-      fontFamily: SERIF,
-      color: c.textSecondary,
-      textTransform: "uppercase",
-      letterSpacing: 1.2,
-      marginBottom: 16,
-    },
-
-    wpmRow: {
+    // ── WPM (compact row) ────────────────────────────────────────────────
+    wpmRowCompact: {
       flexDirection: "row",
       alignItems: "center",
-      justifyContent: "space-between",
-      marginBottom: 16,
+      justifyContent: "center",
+      gap: 16,
+      marginBottom: 8,
     },
-    wpmBtn: {
-      width: 40,
-      height: 40,
-      borderRadius: 20,
+    wpmBtnSmall: {
+      width: 32,
+      height: 32,
+      borderRadius: 16,
       borderWidth: 1,
       borderColor: c.border,
       alignItems: "center",
       justifyContent: "center",
     },
-    wpmBtnText: { fontSize: 20, color: c.textPrimary, lineHeight: 22 },
-    wpmValue: {
-      fontSize: 26,
+    wpmBtnSmallText: { fontSize: 16, color: c.textPrimary, lineHeight: 18 },
+    wpmValueCompact: {
+      fontSize: 18,
       fontFamily: SERIF,
       fontWeight: "700",
       color: c.textPrimary,
+      minWidth: 80,
+      textAlign: "center",
     },
 
-    trackWrap: { marginBottom: 4 },
-    track: {
-      height: 3,
-      backgroundColor: c.divider,
-      borderRadius: 2,
-      overflow: "hidden",
-      marginBottom: 6,
-    },
-    fill: { height: 3, backgroundColor: c.accent, borderRadius: 2 },
-    trackLabels: { flexDirection: "row", justifyContent: "space-between" },
-    trackLabel: { fontSize: 11, color: c.textTertiary, fontFamily: SERIF },
+    divider: { height: 1, backgroundColor: c.divider, marginVertical: 20 },
 
-    divider: { height: 1, backgroundColor: c.divider, marginVertical: 28 },
-
+    // ── Tabs ─────────────────────────────────────────────────────────────
     modeToggle: {
       flexDirection: "row",
-      marginBottom: 10,
+      marginBottom: 16,
       borderWidth: 1,
       borderColor: c.border,
       borderRadius: 8,
@@ -744,26 +1019,7 @@ function makeStyles(c: ThemeColors) {
     modeBtnText: { fontFamily: SERIF, fontSize: 14, color: c.textSecondary },
     modeBtnActiveText: { color: c.activeTabText },
 
-    formatsNote: {
-      fontFamily: SERIF,
-      fontSize: 11,
-      color: c.textTertiary,
-      textAlign: "center",
-      marginBottom: 18,
-    },
-
-    uploadBtn: {
-      borderWidth: 1,
-      borderColor: c.border,
-      borderRadius: 8,
-      borderStyle: "dashed",
-      paddingVertical: 20,
-      alignItems: "center",
-      marginBottom: 16,
-    },
-    dimmed: { opacity: 0.45 },
-    uploadBtnText: { fontFamily: SERIF, fontSize: 16, color: c.textPrimary },
-
+    // ── URL input ────────────────────────────────────────────────────────
     urlRow: { flexDirection: "row", gap: 10, marginBottom: 16 },
     urlInput: {
       flex: 1,
@@ -797,6 +1053,124 @@ function makeStyles(c: ThemeColors) {
       marginBottom: 14,
     },
     progressText: { fontFamily: SERIF, fontSize: 14, color: c.textSecondary },
+
+    // ── Empty state ──────────────────────────────────────────────────────
+    emptyText: {
+      fontFamily: SERIF,
+      fontSize: 14,
+      color: c.textTertiary,
+      textAlign: "center",
+      paddingVertical: 32,
+      paddingHorizontal: 16,
+      lineHeight: 22,
+    },
+
+    // ── Library card ─────────────────────────────────────────────────────
+    libraryCard: {
+      backgroundColor: c.card,
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: c.border,
+      marginBottom: 12,
+      overflow: "hidden",
+    },
+    libraryCardBody: {
+      padding: 14,
+    },
+    libraryTitle: {
+      fontFamily: SERIF,
+      fontSize: 16,
+      color: c.textPrimary,
+      fontWeight: "600",
+      marginBottom: 4,
+      lineHeight: 22,
+    },
+    libraryDomain: {
+      fontFamily: SERIF,
+      fontSize: 12,
+      color: c.textMuted,
+      marginBottom: 3,
+    },
+    libraryMeta: {
+      fontFamily: SERIF,
+      fontSize: 11,
+      color: c.textTertiary,
+    },
+    libraryActions: {
+      flexDirection: "row",
+      borderTopWidth: 1,
+      borderTopColor: c.divider,
+    },
+    libraryActionBtn: {
+      flex: 1,
+      paddingVertical: 10,
+      alignItems: "center",
+      backgroundColor: c.primaryBtn,
+    },
+    libraryActionText: {
+      fontFamily: SERIF,
+      fontSize: 13,
+      fontWeight: "600",
+      color: c.primaryBtnText,
+    },
+    libraryActionBtnMuted: {
+      paddingVertical: 10,
+      paddingHorizontal: 14,
+      alignItems: "center",
+    },
+    libraryActionMutedText: {
+      fontFamily: SERIF,
+      fontSize: 12,
+      color: c.textTertiary,
+    },
+    libraryRemoveText: {
+      fontFamily: SERIF,
+      fontSize: 12,
+      color: c.textTertiary,
+    },
+
+    // ── Section labels ───────────────────────────────────────────────────
+    sectionLabel: {
+      fontFamily: SERIF,
+      fontSize: 12,
+      color: c.textSecondary,
+      textTransform: "uppercase",
+      letterSpacing: 1,
+      marginBottom: 12,
+      textAlign: "center",
+    },
+    sectionToggle: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "center",
+      gap: 6,
+      marginBottom: 12,
+    },
+    sectionChevron: {
+      fontFamily: SERIF,
+      fontSize: 14,
+      color: c.textSecondary,
+    },
+    formatsNote: {
+      fontFamily: SERIF,
+      fontSize: 11,
+      color: c.textTertiary,
+      textAlign: "center",
+      marginBottom: 14,
+    },
+
+    // ── File upload ──────────────────────────────────────────────────────
+    uploadBtn: {
+      borderWidth: 1,
+      borderColor: c.border,
+      borderRadius: 8,
+      borderStyle: "dashed",
+      paddingVertical: 16,
+      alignItems: "center",
+      marginBottom: 16,
+    },
+    dimmed: { opacity: 0.45 },
+    uploadBtnText: { fontFamily: SERIF, fontSize: 15, color: c.textPrimary },
 
     fileInfo: {
       backgroundColor: c.card,
