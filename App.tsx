@@ -5,20 +5,21 @@ import { StatusBar } from 'expo-status-bar';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { StyleSheet } from 'react-native';
 
-import HomeScreen from './src/screens/HomeScreen';
+import LibraryScreen from './src/screens/LibraryScreen';
 import ReaderScreen from './src/screens/ReaderScreen';
 import { WordEntry } from './src/utils/pdfParser';
 import { LanguageProvider } from './src/contexts/LanguageContext';
 import { ThemeProvider, useTheme } from './src/contexts/ThemeContext';
 
 export type RootStackParamList = {
-  Home: undefined;
+  Library: undefined;
   Reader: {
     words: WordEntry[];
     wpm: number;
     numPages: number;
     startIndex: number;
     fileKey: string;
+    libraryItemId?: string;
   };
 };
 
@@ -38,7 +39,7 @@ function AppContent() {
             animation: 'slide_from_right',
           }}
         >
-          <Stack.Screen name="Home" component={HomeScreen} />
+          <Stack.Screen name="Library" component={LibraryScreen} />
           <Stack.Screen name="Reader" component={ReaderScreen} />
         </Stack.Navigator>
       </NavigationContainer>
