@@ -19,6 +19,7 @@ export type RootStackParamList = {
     numPages: number;
     startIndex: number;
     fileKey: string;
+    libraryItemId?: string;
   };
 };
 

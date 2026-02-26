@@ -44,6 +44,28 @@ const strings = {
       '"{title}" is only available as plain text \u2014 EPUB and PDF are not offered for this book.\n\nOpen the plain text file in a new tab?',
     featureDocumentation: "Feature documentation",
 
+    // Library
+    queue: "Queue",
+    archive: "Archive",
+    pasteUrl: "Paste article URL\u2026",
+    save: "Save",
+    saving: "Saving\u2026",
+    fetchingArticle: "Fetching article\u2026",
+    emptyQueue:
+      "Your reading queue is empty. Paste a URL above to save an article for later.",
+    emptyArchive:
+      "No archived articles yet. Articles are automatically archived once you finish reading them.",
+    archiveBtn: "Archive",
+    unarchiveBtn: "Queue",
+    removeBtn: "Remove",
+    readNow: "Read",
+    continueReading: "Continue",
+    savedAgo: "Saved {time}",
+    readAgo: "Read {time}",
+    wordsCount: "{count} words",
+    orUploadFile: "or upload a file",
+    orBrowseGutenberg: "or browse Gutenberg",
+
     // ReaderScreen
     tapToResume: "tap to resume",
     lookUpWord: "look up word",
@@ -101,6 +123,28 @@ const strings = {
     txtOnlyMsg:
       '"{title}" solo est\u00e1 disponible en texto plano \u2014 EPUB y PDF no est\u00e1n disponibles.\n\n\u00bfAbrir el archivo de texto en una nueva pesta\u00f1a?',
     featureDocumentation: "Documentaci\u00f3n de la funci\u00f3n",
+
+    // Library
+    queue: "Cola",
+    archive: "Archivo",
+    pasteUrl: "Pegar URL del art\u00edculo\u2026",
+    save: "Guardar",
+    saving: "Guardando\u2026",
+    fetchingArticle: "Obteniendo art\u00edculo\u2026",
+    emptyQueue:
+      "Tu cola de lectura est\u00e1 vac\u00eda. Pega una URL arriba para guardar un art\u00edculo.",
+    emptyArchive:
+      "No hay art\u00edculos archivados a\u00fan. Los art\u00edculos se archivan autom\u00e1ticamente al terminar de leerlos.",
+    archiveBtn: "Archivar",
+    unarchiveBtn: "Cola",
+    removeBtn: "Eliminar",
+    readNow: "Leer",
+    continueReading: "Continuar",
+    savedAgo: "Guardado {time}",
+    readAgo: "Le\u00eddo {time}",
+    wordsCount: "{count} palabras",
+    orUploadFile: "o sube un archivo",
+    orBrowseGutenberg: "o busca en Gutenberg",
 
     // ReaderScreen
     tapToResume: "toca para continuar",
